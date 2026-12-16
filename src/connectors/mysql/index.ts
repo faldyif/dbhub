@@ -18,10 +18,14 @@ import { buildMySQLSessionStatement } from "../../utils/session-settings.js";
 import {
   withReadOnlyTransaction,
   detectReadOnlyBackstop,
+  detectStarRocksBackstop,
   noBackstopWarning,
+  CURRENT_VERSION_QUERY,
   VERSION_COMMENT_QUERY,
   type ReadOnlyBackstop,
 } from "../../utils/readonly-transaction.js";
+import { isBareVersionComment, isStarRocks } from "../../utils/server-flavor.js";
+import { assertStarRocksReadOnly } from "../../utils/starrocks-readonly.js";
 import {
   CANCEL_QUERY_TIMEOUT_MS,
   clientQueryTimeoutMs,
@@ -78,7 +82,7 @@ class MySQLDSNParser implements DSNParser {
       // This will handle special characters in passwords, etc.
       const url = new SafeURL(dsn);
 
-      const database = url.pathname ? url.pathname.substring(1) : ''; // Remove leading '/' if exists
+      const database = url.pathname ? url.pathname.substring(1) : ""; // Remove leading '/' if exists
       requireDatabaseInDSN(database, dsn, "MySQL");
 
       const config: mysql.PoolOptions = {
@@ -137,7 +141,7 @@ class MySQLDSNParser implements DSNParser {
         config.authPlugins = {
           mysql_clear_password: () => () => {
             return Buffer.from(url.password + "\0");
-          }
+          },
         };
         // AWS IAM authentication requires SSL, enable if not already configured
         if (config.ssl === undefined) {
@@ -163,7 +167,7 @@ class MySQLDSNParser implements DSNParser {
 
   isValidDSN(dsn: string): boolean {
     try {
-      return dsn.startsWith('mysql://');
+      return dsn.startsWith("mysql://");
     } catch (error) {
       return false;
     }
@@ -260,6 +264,9 @@ export function applyOnEveryConnection(pool: mysql.Pool, statement: string): voi
   });
 }
 
+/** Time limit for each step of the StarRocks trial transaction when no connection_timeout is set. */
+const STARROCKS_TRIAL_TIMEOUT_MS = 10_000;
+
 /**
  * Take a connection from the pool, giving up after `timeoutMs` when every
  * connection is in use, as pg-pool does with connectionTimeoutMillis. mysql2
@@ -280,7 +287,9 @@ export async function getConnectionWithin(
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       timedOut = true;
-      reject(new Error(`Timed out after ${timeoutMs} ms waiting for a free connection from the pool`));
+      reject(
+        new Error(`Timed out after ${timeoutMs} ms waiting for a free connection from the pool`)
+      );
     }, timeoutMs);
   });
   try {
@@ -316,10 +325,17 @@ export class MySQLConnector extends MySQLFamilyConnector {
   private connectionTimeoutMs?: number;
   // How the read-only backstop takes effect on this server (which session
   // variable to save/restore; TiDB rejects `START TRANSACTION READ ONLY`
-  // unless tidb_enable_noop_functions is on; Apache Doris has no transactional
-  // backstop at all). Detected once at connect time. MySQL-compatible servers
-  // are special-cased here only: the MariaDB connector does no such detection.
-  private readOnlyBackstop: ReadOnlyBackstop = { kind: "session", variable: "transaction_read_only" };
+  // unless tidb_enable_noop_functions is on, StarRocks always; Apache Doris and
+  // older StarRocks have no transactional backstop at all). Detected once at
+  // connect time. MySQL-compatible servers are special-cased here only: the
+  // MariaDB connector does no such detection.
+  private readOnlyBackstop: ReadOnlyBackstop = {
+    kind: "session",
+    variable: "transaction_read_only",
+  };
+  // StarRocks reads SQL differently from MySQL, so read-only SQL gets a check of
+  // its own there (see starrocks-readonly.ts).
+  private isStarRocks = false;
 
   clone(): Connector {
     return new MySQLConnector();
@@ -384,12 +400,20 @@ export class MySQLConnector extends MySQLFamilyConnector {
 
       // Test the connection and detect the server flavor in the same round trip.
       const [rows] = (await this.pool.query("SELECT VERSION() AS version")) as [any[], any];
-      this.readOnlyBackstop = detectReadOnlyBackstop(
-        rows[0]?.version,
-        await this.probeVersionComment()
+      const versionComment = await this.probe(VERSION_COMMENT_QUERY, "version_comment");
+      this.isStarRocks = isStarRocks(
+        versionComment,
+        isBareVersionComment(versionComment)
+          ? await this.probe(CURRENT_VERSION_QUERY, "current_version")
+          : undefined
       );
+      this.readOnlyBackstop =
+        (this.isStarRocks ? await this.tryStarRocksBackstop() : undefined) ??
+        detectReadOnlyBackstop(rows[0]?.version, versionComment);
       if (this.readOnlyBackstop.kind === "none") {
-        console.error(noBackstopWarning(this.sourceId));
+        console.error(
+          noBackstopWarning(this.sourceId, this.isStarRocks ? "StarRocks" : "Apache Doris")
+        );
       }
     } catch (err) {
       // Tear down the pool if it was created before the failure, otherwise it
@@ -405,16 +429,32 @@ export class MySQLConnector extends MySQLFamilyConnector {
   }
 
   /**
-   * Reads `@@version_comment`, which identifies MySQL-protocol servers whose
-   * `VERSION()` looks stock (Apache Doris). Best effort: a server without the
-   * variable yields undefined, which keeps the default read-only backstop.
+   * Reads one value that helps identify MySQL-protocol servers whose
+   * `VERSION()` looks stock (Apache Doris, StarRocks). Best effort: a server
+   * that rejects the query yields undefined, which keeps the default read-only
+   * backstop.
    */
-  private async probeVersionComment(): Promise<unknown> {
+  private async probe(query: string, column: string): Promise<unknown> {
     try {
-      const [rows] = (await this.pool!.query(VERSION_COMMENT_QUERY)) as [any[], any];
-      return rows[0]?.version_comment;
+      const [rows] = (await this.pool!.query(query)) as [any[], any];
+      return rows[0]?.[column];
     } catch {
       return undefined;
+    }
+  }
+
+  /**
+   * Runs detectStarRocksBackstop on a connection of its own, discarded
+   * afterwards. Each step has a time limit, so a server that does not answer
+   * cannot stop connect.
+   */
+  private async tryStarRocksBackstop(): Promise<ReadOnlyBackstop | undefined> {
+    const timeout = this.connectionTimeoutMs ?? STARROCKS_TRIAL_TIMEOUT_MS;
+    const conn = await getConnectionWithin(this.pool!, timeout);
+    try {
+      return await detectStarRocksBackstop({ query: (sql) => conn.query({ sql, timeout }) });
+    } finally {
+      conn.destroy();
     }
   }
 
@@ -458,25 +498,36 @@ export class MySQLConnector extends MySQLFamilyConnector {
     let isConnectionDiscarded = false;
     const timeout = this.clientQueryTimeoutMs;
     try {
+      if (this.isStarRocks && options.readonly) {
+        // Refuse before a transaction opens. Each statement is checked again
+        // below, in the exact form that is sent.
+        assertStarRocksReadOnly(parameters?.length ? conn.format(sql, parameters) : sql);
+      }
       // Engine-level read-only backstop (shared with MariaDB); see
-      // withReadOnlyTransaction for the semantics and the TiDB/Doris caveats.
-      return await withReadOnlyTransaction(
-        conn,
-        options.readonly,
-        this.readOnlyBackstop,
-        () =>
-          this.executeStatements(sql, options, (processedSQL) => {
-            // Use dedicated connection with multipleStatements: true support
-            // Pass parameters if provided, with optional query timeout.
-            // Rows are fetched positionally (rowsAsArray); mysql2 resolves to
-            // [rows, fields], which is what executeStatements expects.
-            const queryOptions = { sql: processedSQL, timeout, rowsAsArray: true };
-            return (
-              parameters && parameters.length > 0
-                ? conn.query(queryOptions, parameters)
-                : conn.query(queryOptions)
-            ) as Promise<[any, any]>;
-          })
+      // withReadOnlyTransaction for the semantics and the TiDB/Doris/StarRocks
+      // caveats.
+      return await withReadOnlyTransaction(conn, options.readonly, this.readOnlyBackstop, () =>
+        this.executeStatements(sql, options, (processedSQL) => {
+          // Use dedicated connection with multipleStatements: true support
+          // Pass parameters if provided, with optional query timeout.
+          // Rows are fetched positionally (rowsAsArray); mysql2 resolves to
+          // [rows, fields], which is what executeStatements expects.
+          const queryOptions = { sql: processedSQL, timeout, rowsAsArray: true };
+          if (this.isStarRocks && options.readonly) {
+            // Fill the parameters in first, so that the text checked is the
+            // text sent.
+            if (parameters && parameters.length > 0) {
+              queryOptions.sql = conn.format(processedSQL, parameters);
+            }
+            assertStarRocksReadOnly(queryOptions.sql);
+            return conn.query(queryOptions) as Promise<[any, any]>;
+          }
+          return (
+            parameters && parameters.length > 0
+              ? conn.query(queryOptions, parameters)
+              : conn.query(queryOptions)
+          ) as Promise<[any, any]>;
+        })
       );
     } catch (error) {
       if (isClientSideTimeout(error)) {

@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { isDorisVersionComment, isTiDBVersion } from "../server-flavor.js";
+import {
+  isBareVersionComment,
+  isDorisVersionComment,
+  isStarRocks,
+  isTiDBVersion,
+} from "../server-flavor.js";
 
 describe("isTiDBVersion", () => {
   it("detects TiDB version strings", () => {
@@ -42,5 +47,50 @@ describe("isDorisVersionComment", () => {
     expect(isDorisVersionComment(null)).toBe(false);
     expect(isDorisVersionComment("")).toBe(false);
     expect(isDorisVersionComment(42)).toBe(false);
+  });
+});
+
+describe("isStarRocks", () => {
+  // Strings reported by the official images.
+  it.each(["3.4.10-965be75", "3.5.21-85fccf8", "4.2.1-fa60c05"])(
+    "detects %s when current_version() answers with a version too",
+    (reported) => {
+      expect(isBareVersionComment(reported)).toBe(true);
+      expect(isStarRocks(reported, reported)).toBe(true);
+    }
+  );
+
+  it("detects releases before 3.1, whose comment names the product", () => {
+    expect(isStarRocks("StarRocks version 2.5.22")).toBe(true);
+    expect(isStarRocks("StarRocks version 3.0.9")).toBe(true);
+    expect(isStarRocks("Not StarRocks version 1")).toBe(false);
+  });
+
+  it("detects a cluster in a rolling upgrade, where the two versions differ", () => {
+    expect(isStarRocks("3.5.21-85fccf8", "4.2.1-fa60c05")).toBe(true);
+  });
+
+  it("needs both values, version-shaped", () => {
+    expect(isStarRocks("3.5.21-85fccf8", undefined)).toBe(false);
+    expect(isStarRocks("3.5.21-85fccf8", "")).toBe(false);
+    expect(isStarRocks("3.5.21-85fccf8", "custom")).toBe(false);
+    expect(isStarRocks(undefined, undefined)).toBe(false);
+    expect(isStarRocks("", "")).toBe(false);
+    expect(isStarRocks(3.5, 3.5)).toBe(false);
+    expect(isStarRocks("custom", "custom")).toBe(false);
+  });
+
+  it.each([
+    "MySQL Community Server - GPL",
+    "mariadb.org binary distribution",
+    "TiDB Server (Apache License 2.0) Community Edition, MySQL 8.0 compatible",
+    "Doris version doris-4.0.8-rc01-1234abcd",
+    "",
+    undefined,
+    null,
+    42,
+  ])("neither matches nor asks for current_version() when the comment is %j", (comment) => {
+    expect(isBareVersionComment(comment)).toBe(false);
+    expect(isStarRocks(comment)).toBe(false);
   });
 });

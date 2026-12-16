@@ -9,6 +9,8 @@ import {
   readOnlyClose,
   TIDB_OPEN,
   TIDB_CLOSE,
+  CURRENT_VERSION_QUERY,
+  STARROCKS_TRIAL_READS,
   VERSION_COMMENT_QUERY,
 } from "../../utils/readonly-transaction.js";
 
@@ -33,8 +35,10 @@ const MARIADB_COMMIT = readOnlyClose("tx_read_only", "COMMIT", 0);
  *                    ... COMMIT; SET SESSION <flag> = <value read>
  *   TiDB          -> START TRANSACTION ... ROLLBACK   (writes discarded)
  *   Apache Doris  -> no wrapping at all               (classifier only)
+ *   StarRocks     -> as TiDB if a trial transaction works at connect, else as Doris;
+ *                    the SQL also has to pass assertStarRocksReadOnly
  *
- * TiDB and Doris are detected by the MySQL connector only. The MariaDB
+ * TiDB, Doris and StarRocks are detected by the MySQL connector only. The MariaDB
  * connector does no server detection and always takes the first form.
  *
  * The session-level READ ONLY is what stops DDL, which commits implicitly and
@@ -67,6 +71,10 @@ const TIDB_VERSION = "8.0.11-TiDB-v7.5.0";
 // Doris reports a stock-looking VERSION(); only @@version_comment gives it away.
 const DORIS_VERSION = "5.7.99";
 const DORIS_VERSION_COMMENT = "Doris version doris-4.0.8-rc01-1234abcd";
+// StarRocks names itself nowhere; current_version() repeating @@version_comment does.
+const STARROCKS_VERSION = "8.0.33";
+const STARROCKS_35 = "3.5.21-85fccf8";
+const STARROCKS_34 = "3.4.10-965be75";
 
 /**
  * Records every statement issued on the dedicated connection. `failOn` lets a
@@ -79,7 +87,9 @@ function makeFakePool(
   /** What the server reports for @@session.<flag> before the guard is raised. */
   flag: unknown = 0,
   /** What the connect-time @@version_comment probe answers; an Error makes it fail. */
-  versionComment: string | Error = "MySQL Community Server - GPL"
+  versionComment: string | Error = "MySQL Community Server - GPL",
+  /** What `current_version()` answers; only StarRocks has the function. */
+  currentVersion: string | Error = new Error("FUNCTION current_version does not exist")
 ) {
   const statements: string[] = [];
   const conn = {
@@ -89,7 +99,9 @@ function makeFakePool(
       statements.push(sql);
       const failure = failOn?.(sql);
       if (failure) throw failure;
-      const results = wrapResults(sql.startsWith("SELECT @@session.") ? [{ ro: flag }] : [{ id: 1 }]);
+      const results = wrapResults(
+        sql.startsWith("SELECT @@session.") ? [{ ro: flag }] : [{ id: 1 }]
+      );
       // mariadb answers a `metaAsArray` query with [rows, meta].
       return typeof arg === "object" && arg.metaAsArray ? [results, []] : results;
     }),
@@ -102,6 +114,10 @@ function makeFakePool(
       if (sql === VERSION_COMMENT_QUERY) {
         if (versionComment instanceof Error) throw versionComment;
         return wrapResults([{ version_comment: versionComment }]);
+      }
+      if (sql === CURRENT_VERSION_QUERY) {
+        if (currentVersion instanceof Error) throw currentVersion;
+        return wrapResults([{ current_version: currentVersion }]);
       }
       return wrapResults([{ version }]);
     }),
@@ -190,15 +206,18 @@ describe("readonly transaction strategy", () => {
       ["the string '1'", "1", 1],
       ["the bigint 1n", 1n, 1],
       ["the string '0'", "0", 0],
-    ])("accepts the flag as %s from drivers that return strings or bigints", async (_label, raw, saved) => {
-      const { pool, statements } = makeFakePool(MYSQL_VERSION, asMysql, undefined, raw);
-      const connector = await connectMysql(pool);
-      await connector.executeSQL("SELECT 1", { readonly: true });
+    ])(
+      "accepts the flag as %s from drivers that return strings or bigints",
+      async (_label, raw, saved) => {
+        const { pool, statements } = makeFakePool(MYSQL_VERSION, asMysql, undefined, raw);
+        const connector = await connectMysql(pool);
+        await connector.executeSQL("SELECT 1", { readonly: true });
 
-      expect(statements[statements.length - 1]).toBe(
-        readOnlyClose("transaction_read_only", "COMMIT", saved as 0 | 1)
-      );
-    });
+        expect(statements[statements.length - 1]).toBe(
+          readOnlyClose("transaction_read_only", "COMMIT", saved as 0 | 1)
+        );
+      }
+    );
 
     it("refuses to proceed when the flag cannot be read", async () => {
       const { pool, conn, statements } = makeFakePool(MYSQL_VERSION, asMysql, (sql) =>
@@ -268,6 +287,143 @@ describe("readonly transaction strategy", () => {
       await connector.executeSQL("SELECT 1", { readonly: true });
 
       expect(statements).toEqual([READ_FLAG, READ_ONLY_OPEN, "SELECT 1", READ_ONLY_COMMIT]);
+    });
+
+    describe("StarRocks", () => {
+      const OPENED = { info: "R{'label':'9454c050', 'status':'PREPARE', 'txnId':'6'}" };
+
+      async function connectStarRocks(reported: string, opened: unknown) {
+        const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+        const fake = makeFakePool(STARROCKS_VERSION, asMysql, undefined, 0, reported, reported);
+        const answer = fake.conn.query.getMockImplementation()!;
+        fake.conn.query.mockImplementation(async (arg: any) => {
+          const rows = await answer(arg);
+          // The trial sends { sql, timeout }; queries after it send text.
+          return (arg?.sql ?? arg) === TIDB_OPEN ? [opened, undefined] : rows;
+        });
+        const connector = await connectMysql(fake.pool);
+        // The trial transaction runs on a connection that is then thrown away.
+        const trial = fake.statements.splice(0);
+        expect(fake.conn.destroy).toHaveBeenCalledTimes(1);
+        return { ...fake, connector, trial, warn };
+      }
+
+      it("uses a plain transaction + ROLLBACK when the server supports it", async () => {
+        const { connector, statements, trial, warn } = await connectStarRocks(STARROCKS_35, OPENED);
+        await connector.executeSQL("SELECT 1", { readonly: true });
+
+        expect(trial).toEqual([TIDB_OPEN, ...STARROCKS_TRIAL_READS, TIDB_CLOSE]);
+        expect(statements).toEqual([TIDB_OPEN, "SELECT 1", TIDB_CLOSE]);
+        expect(warn).not.toHaveBeenCalled();
+      });
+
+      it("runs unwrapped, with a warning, when START TRANSACTION does nothing", async () => {
+        const { connector, statements, warn } = await connectStarRocks(STARROCKS_34, { info: "" });
+        await connector.executeSQL("SELECT 1", { readonly: true });
+
+        expect(statements).toEqual(["SELECT 1"]);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn.mock.calls[0][0]).toContain("StarRocks detected");
+      });
+
+      it("never sends SQL that StarRocks would read differently", async () => {
+        const { connector, statements } = await connectStarRocks(STARROCKS_34, { info: "" });
+        for (const maxRows of [undefined, 100]) {
+          await expect(
+            connector.executeSQL("SELECT 1 # x; COMMIT; DROP TABLE t; SELECT 1", {
+              readonly: true,
+              maxRows,
+            })
+          ).rejects.toThrow("Read-only mode:");
+        }
+        expect(statements).toEqual([]);
+      });
+
+      it("refuses before a transaction opens", async () => {
+        const { connector, statements } = await connectStarRocks(STARROCKS_35, OPENED);
+        await expect(
+          connector.executeSQL("SELECT 1 # x; COMMIT; DROP TABLE t", { readonly: true })
+        ).rejects.toThrow("Read-only mode:");
+        expect(statements).toEqual([]);
+      });
+
+      it("keeps the READ ONLY transaction when the trial fails in an unknown way", async () => {
+        const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+        const fake = makeFakePool(
+          STARROCKS_VERSION,
+          asMysql,
+          undefined,
+          0,
+          STARROCKS_35,
+          STARROCKS_35
+        );
+        const answer = fake.conn.query.getMockImplementation()!;
+        fake.conn.query.mockImplementation(async (arg: any) => {
+          const sql = arg?.sql ?? arg;
+          if (sql === TIDB_OPEN) return [OPENED, undefined];
+          if (sql === STARROCKS_TRIAL_READS[1]) throw new Error("Access denied");
+          return answer(arg);
+        });
+        const connector = await connectMysql(fake.pool);
+        fake.statements.splice(0);
+        await connector.executeSQL("SELECT 1", { readonly: true });
+
+        expect(fake.statements).toEqual([READ_FLAG, READ_ONLY_OPEN, "SELECT 1", READ_ONLY_COMMIT]);
+        expect(warn).not.toHaveBeenCalled();
+      });
+
+      it("checks and sends the text with parameters filled in", async () => {
+        const { connector, conn, statements } = await connectStarRocks(STARROCKS_34, { info: "" });
+        (conn as any).format = vi.fn(() => "SELECT 'it\\'s'");
+        await connector.executeSQL("SELECT ?", { readonly: true }, ["it's"]);
+        (conn as any).format = vi.fn(() => "SELECT 1; DROP TABLE t");
+        await expect(connector.executeSQL("SELECT ?", { readonly: true }, ["x"])).rejects.toThrow();
+
+        expect(statements).toEqual(["SELECT 'it\\'s'"]);
+      });
+
+      it("leaves writable executions alone", async () => {
+        const { connector, statements } = await connectStarRocks(STARROCKS_35, OPENED);
+        await connector.executeSQL("INSERT INTO t VALUES (1) # note", {});
+
+        expect(statements).toEqual(["INSERT INTO t VALUES (1) # note"]);
+      });
+    });
+
+    it("keeps the READ ONLY backstop when current_version() cannot be read", async () => {
+      const { pool, statements } = makeFakePool(
+        STARROCKS_VERSION,
+        asMysql,
+        undefined,
+        0,
+        STARROCKS_35
+      );
+      const connector = await connectMysql(pool);
+      await connector.executeSQL("SELECT 1", { readonly: true });
+
+      expect(pool.query).toHaveBeenCalledWith(CURRENT_VERSION_QUERY);
+      expect(statements).toEqual([READ_FLAG, READ_ONLY_OPEN, "SELECT 1", READ_ONLY_COMMIT]);
+    });
+
+    it.each([
+      ["MySQL", MYSQL_VERSION, undefined],
+      [
+        "TiDB",
+        TIDB_VERSION,
+        "TiDB Server (Apache License 2.0) Community Edition, MySQL 8.0 compatible",
+      ],
+      ["Apache Doris", DORIS_VERSION, DORIS_VERSION_COMMENT],
+    ])("applies no StarRocks probe or check to %s", async (_name, version, versionComment) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { pool, statements } = makeFakePool(version, asMysql, undefined, 0, versionComment);
+      const connector = await connectMysql(pool);
+      expect(pool.query).not.toHaveBeenCalledWith(CURRENT_VERSION_QUERY);
+      expect(pool.getConnection).not.toHaveBeenCalled();
+
+      // Fine on these servers, refused on StarRocks.
+      const sql = "SELECT /*!40001 SQL_NO_CACHE */ 1 # note";
+      await connector.executeSQL(sql, { readonly: true });
+      expect(statements).toContain(sql);
     });
 
     it("opens no transaction when readonly is off", async () => {
@@ -348,15 +504,12 @@ describe("readonly transaction strategy", () => {
         release: vi.fn(),
         destroy: vi.fn(),
       };
-      pool.getConnection = vi
-        .fn()
-        .mockResolvedValueOnce(conn)
-        .mockResolvedValueOnce(killerConn);
+      pool.getConnection = vi.fn().mockResolvedValueOnce(conn).mockResolvedValueOnce(killerConn);
       const connector = await connectMysql(pool);
 
-      await expect(
-        connector.executeSQL("SELECT SLEEP(8)", { readonly: true })
-      ).rejects.toThrow("Query inactivity timeout");
+      await expect(connector.executeSQL("SELECT SLEEP(8)", { readonly: true })).rejects.toThrow(
+        "Query inactivity timeout"
+      );
 
       // The connection's command queue is stuck behind the abandoned query,
       // so attempting ROLLBACK on it would hang until the server-side
@@ -397,7 +550,9 @@ describe("readonly transaction strategy", () => {
       );
       // A server that rejects the variable must not break the connection.
       const callback = rawConnection.query.mock.calls[0][1];
-      expect(() => callback(new Error("Unknown system variable 'max_execution_time'"))).not.toThrow();
+      expect(() =>
+        callback(new Error("Unknown system variable 'max_execution_time'"))
+      ).not.toThrow();
     });
 
     it("leaves the session alone when query_timeout is not configured", async () => {

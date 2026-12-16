@@ -49,6 +49,12 @@ A statement goes through two layers.
 | ClickHouse | `readonly = 1` setting on the request | — |
 | TiDB (`mysql://`) | Transaction that is always rolled back (TiDB rejects `READ ONLY` transactions) | DDL |
 | Apache Doris (`mysql://`) | None. Doris does not run queries inside a transaction; DBHub logs a warning when it connects | Everything |
+| StarRocks where a trial transaction works (`mysql://`) | Transaction that is always rolled back (StarRocks rejects `READ ONLY` transactions, and rejects DDL inside this one) | `SET`, and any statement that writes outside the transaction: a rollback does not undo these |
+| Other StarRocks (`mysql://`) | None. These servers cannot run every read inside a transaction that is rolled back; DBHub logs a warning when it connects | Everything |
+
+Where everything is left to the classifier, it is the only thing in DBHub that stops a write, so connect with a least-privilege database account.
+
+StarRocks parses some SQL differently from MySQL, so DBHub checks it a second time there and refuses anything the two would parse differently. In read-only mode, start a comment with `-- ` rather than `#` or `/*!`, and leave out optimizer hints (`/*+ ... */`), which can run a subquery. DBHub also refuses a function that reaches outside the server, such as `FILES()`, `http_request()`, `to_file()` or `ai_*()`. DBHub chooses between the two StarRocks rows by trying a transaction when it connects. If `enable_sql_transaction` is off, or a writable tool turns it off later, only the classifier is left.
 
 On SQL Server, statements that would end the transaction or run outside it are rejected before it opens: `COMMIT`/`ROLLBACK`, dynamic SQL such as `EXEC`, and pass-through data sources such as `OPENQUERY`.
 

@@ -45,6 +45,13 @@
  * form applies: the batch runs unwrapped and the read-only classifier is the
  * only guard. A least-privilege database account is the engine-level protection
  * there.
+ *
+ * StarRocks (see isStarRocks) rejects the READ ONLY modifier as well, and
+ * ignores the session flag. Recent releases can take the TiDB form. Older ones
+ * accept START TRANSACTION and do nothing, or refuse SELECT or SHOW inside a
+ * transaction; those are treated like Doris. The MySQL connector tries it out
+ * at connect time (detectStarRocksBackstop). In both cases it also checks the
+ * SQL against StarRocks' own lexical rules first (starrocks-readonly.ts).
  */
 
 import { isClientSideTimeout } from "./query-timeout.js";
@@ -70,9 +77,9 @@ export type ReadOnlyVariable = "transaction_read_only" | "tx_read_only";
 export type ReadOnlyBackstop =
   /** Stock MySQL/MariaDB: session READ ONLY around a READ ONLY transaction. */
   | { kind: "session"; variable: ReadOnlyVariable }
-  /** TiDB (MySQL connector only): plain transaction, always rolled back. */
+  /** TiDB, recent StarRocks (MySQL connector only): plain transaction, always rolled back. */
   | { kind: "rollback" }
-  /** Apache Doris (MySQL connector only): no transaction a query can run in; classifier only. */
+  /** Apache Doris, older StarRocks (MySQL connector only): no transaction a query can run in; classifier only. */
   | { kind: "none" };
 
 /**
@@ -89,7 +96,7 @@ export const MARIADB_READ_ONLY_BACKSTOP: ReadOnlyBackstop = {
  * MySQL connector only. Pick the backstop from the server's `SELECT VERSION()`
  * string and, when it could be read, `@@version_comment`. Only a positive Doris
  * match drops the backstop: a missing or unrecognized comment keeps the
- * transactional form.
+ * transactional form. StarRocks is handled by detectStarRocksBackstop.
  */
 export function detectReadOnlyBackstop(
   version: unknown,
@@ -129,11 +136,24 @@ function readOnlyVariableFor(version: unknown): ReadOnlyVariable {
  */
 export const VERSION_COMMENT_QUERY = "SELECT @@version_comment AS version_comment";
 
+/**
+ * Follow-up probe that identifies StarRocks. Only sent when the comment is a
+ * bare version number (isBareVersionComment), so other servers never see it.
+ */
+export const CURRENT_VERSION_QUERY = "SELECT current_version() AS current_version";
+
 /** Logged once at connect time when a server has no engine-level backstop. */
-export function noBackstopWarning(sourceId: string): string {
+export function noBackstopWarning(
+  sourceId: string,
+  server: "Apache Doris" | "StarRocks" = "Apache Doris"
+): string {
+  const reason =
+    server === "StarRocks"
+      ? "StarRocks detected. This server cannot run read-only queries inside a transaction that is rolled back"
+      : "Apache Doris detected. Doris cannot run queries inside a read-only transaction";
   return (
-    `MySQL source "${sourceId}": Apache Doris detected. Doris cannot run queries inside a ` +
-    `read-only transaction, so read-only tools on this source are enforced by SQL validation alone. ` +
+    `MySQL source "${sourceId}": ${reason}, so read-only tools on this source ` +
+    `are enforced by SQL validation alone. ` +
     `Connect with a least-privilege, read-only database account.`
   );
 }
@@ -155,9 +175,51 @@ export function readOnlyClose(
   return `${end}; SET SESSION ${variable} = ${saved}`;
 }
 
-/** TiDB counterparts: no READ ONLY, and always discard. */
+/** TiDB and recent StarRocks counterparts: no READ ONLY, and always discard. */
 export const TIDB_OPEN = "START TRANSACTION";
 export const TIDB_CLOSE = "ROLLBACK";
+
+/** How StarRocks refuses a statement that a transaction does not support. */
+export const STARROCKS_READ_REFUSED = /Explicit transaction only support/i;
+
+/** Reads a StarRocks transaction has to accept for the rollback form to be usable. */
+export const STARROCKS_TRIAL_READS = ["SELECT 1", "SHOW VARIABLES LIKE 'version'"];
+
+/**
+ * Pick the backstop for a StarRocks server by trying the rollback form on
+ * `conn`. Which reads a transaction accepts varies by patch release, and
+ * `enable_sql_transaction` can switch transactions off, so the version does not
+ * tell. A server that really opens one returns its label in the OK packet.
+ *
+ * Returns "none" only for the two answers StarRocks is known to give: no label
+ * (transactions are off, or do nothing before 3.5), or the error that a read is
+ * not supported in a transaction. Returns undefined for any other error, so the
+ * caller keeps the READ ONLY transaction. Rethrows a lost connection.
+ */
+export async function detectStarRocksBackstop(
+  conn: ReadOnlyTransactionConnection
+): Promise<ReadOnlyBackstop | undefined> {
+  try {
+    const [opened] = (await conn.query(TIDB_OPEN)) as [{ info?: unknown } | undefined];
+    if (!String(opened?.info ?? "").includes("label")) {
+      return { kind: "none" };
+    }
+    for (const read of STARROCKS_TRIAL_READS) {
+      await conn.query(read);
+    }
+    return { kind: "rollback" };
+  } catch (error) {
+    if ((error as { fatal?: boolean } | undefined)?.fatal) {
+      throw error;
+    }
+    return STARROCKS_READ_REFUSED.test(String((error as Error | undefined)?.message))
+      ? { kind: "none" }
+      : undefined;
+  } finally {
+    // Some releases keep the transaction of a connection that just goes away.
+    await conn.query(TIDB_CLOSE).catch(() => {});
+  }
+}
 
 /**
  * Read the flag into application state. Refuses to proceed on anything but a
@@ -191,8 +253,8 @@ function parseFlag(raw: unknown): 0 | 1 | undefined {
 /**
  * Run `execute` inside the read-only backstop.
  *
- * When `readonly` is false, or the server has no backstop (Doris), the callback
- * runs untouched, so callers can wrap unconditionally.
+ * When `readonly` is false, or the server has no backstop (kind "none"), the
+ * callback runs untouched, so callers can wrap unconditionally.
  *
  * @param conn Pool connection; must be the same connection the callback queries on.
  * @param readonly Whether read-only enforcement is active for this execution.
